@@ -254,6 +254,10 @@ mod tests {
             actual.remove("pane.link.resolve").as_deref(),
             Some("f5e4a3e01453ae7b188f127ce951c12c20e0bebcc17cc364eeb6d1a01fd5bf81")
         );
+        assert_eq!(
+            actual.remove("server.detach_other_clients").as_deref(),
+            Some("3236b66a22400c05bf78cd791686b2b04bd59b2eae9c87b4964c2da02d0fdd84")
+        );
 
         assert_eq!(
             actual, expected,
@@ -312,6 +316,9 @@ mod tests {
         assert!(supports_client_shell_method(&Method::ServerReloadConfig(
             crate::api::schema::EmptyParams::default(),
         )));
+        assert!(supports_client_shell_method(
+            &Method::ServerDetachOtherClients(crate::api::schema::EmptyParams::default(),)
+        ));
         assert!(supports_client_shell_method(&Method::PaneLinkActivate(
             crate::api::schema::PaneLinkActivateParams {
                 pane_id: "w1:p1".into(),

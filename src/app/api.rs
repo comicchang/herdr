@@ -976,6 +976,10 @@ impl App {
                     },
                 }
             }
+            Method::ServerDetachOtherClients(_) => SuccessResponse {
+                id: request.id,
+                result: ResponseResult::ClientsDetached { detached_count: 0 },
+            },
             Method::ServerAgentManifests(_) => {
                 self.state.refresh_agent_manifest_summaries();
                 let update_status = crate::detect::manifest_update::load_status();

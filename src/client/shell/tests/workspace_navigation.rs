@@ -1026,3 +1026,39 @@ fn kitty_ctrl_bracket_cancels_a_blocked_foreign_preview() {
     assert_ne!(state.mode, ClientShellMode::Navigate);
     assert!(state.navigate_workspace_id.is_none());
 }
+
+#[test]
+fn prefix_shift_d_emits_server_detach_other_clients() {
+    use crate::api::schema::{EmptyParams, Method, ResponseResult};
+
+    let mut state = local_navigation_state(false);
+    // Press default prefix (ctrl+b) then Shift+D ('D').
+    let prefix_outcome = state.handle_input_bytes(b"\x02");
+    assert!(prefix_outcome.actions.is_empty());
+
+    let detach_outcome = state.handle_input_bytes(b"D");
+    let [ClientShellAction::Endpoint {
+        boot_id, request, ..
+    }] = detach_outcome.actions.as_slice()
+    else {
+        panic!(
+            "expected ServerDetachOtherClients endpoint request, got {:?}",
+            detach_outcome.actions
+        );
+    };
+    assert_eq!(
+        request.method,
+        Method::ServerDetachOtherClients(EmptyParams::default())
+    );
+    let boot_id = boot_id.clone();
+    let request_id = request.id.clone();
+
+    let (repaint, follow_up) = state.handle_endpoint_result(
+        &boot_id,
+        &request_id,
+        Ok(ResponseResult::ClientsDetached { detached_count: 1 }),
+    );
+    assert!(!repaint);
+    assert!(follow_up.is_empty());
+    assert!(state.visible_endpoint_notice.is_none());
+}

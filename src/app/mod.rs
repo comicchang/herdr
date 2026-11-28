@@ -542,6 +542,7 @@ impl App {
             outer_terminal_focus: None,
             prefix_keys,
             headless_size: config.headless_size(),
+            exclusive_client_geometry: config.server.exclusive_client_geometry,
             agent_panel_sort,
             agent_view_override: None,
             sidebar_agents: config.ui.sidebar.agents.clone(),
@@ -981,6 +982,7 @@ impl App {
             } else {
                 self.state.headless_size = config.headless_size();
             }
+            self.state.exclusive_client_geometry = config.server.exclusive_client_geometry;
         }
 
         if !invalid_section("advanced") {

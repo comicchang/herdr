@@ -2027,7 +2027,12 @@ impl HeadlessServer {
                     self.app.mark_git_status_refresh_due(Instant::now());
                 }
                 self.sync_foreground_client_state();
-                self.claim_unowned_shell_tab_geometry(client_id, true);
+                if surface_active && self.exclusive_client_geometry_enabled() {
+                    self.yield_other_shell_clients_geometry(client_id);
+                    self.claim_shell_tab_geometry(client_id, true);
+                } else {
+                    self.claim_unowned_shell_tab_geometry(client_id, true);
+                }
                 self.nudge_handoff_panes_on_first_client_attach();
                 true
             }
@@ -2253,6 +2258,11 @@ impl HeadlessServer {
                     return false;
                 }
                 client.request_repaint();
+                if self.exclusive_client_geometry_enabled()
+                    && self.foreground_client_id.is_some_and(|fg| fg != client_id)
+                {
+                    return true;
+                }
                 self.promote_client_to_foreground(client_id);
                 self.resize_shell_tab_if_controller(client_id, true);
                 true
@@ -2300,6 +2310,7 @@ impl HeadlessServer {
                 }
                 if focused {
                     self.promote_client_to_foreground(client_id);
+                    self.yield_other_shell_clients_geometry(client_id);
                     self.claim_shell_tab_geometry(client_id, false);
                     if !another_focused_viewer {
                         if let Some(target) = self.shell_focus_target(client_id) {
@@ -2427,6 +2438,9 @@ impl HeadlessServer {
                     client
                         .track_shell_input(ClientShellInputTarget::Pane(pane_id.clone()), &events);
                 }
+                if interaction {
+                    self.yield_other_shell_clients_geometry(client_id);
+                }
                 let foreground_changed =
                     interaction && self.promote_client_to_foreground(client_id);
                 let geometry_changed =
@@ -2519,6 +2533,9 @@ impl HeadlessServer {
                         ClientShellInputTarget::Popup(terminal_id.clone()),
                         &events,
                     );
+                }
+                if interaction {
+                    self.yield_other_shell_clients_geometry(client_id);
                 }
                 let foreground_changed =
                     interaction && self.promote_client_to_foreground(client_id);
@@ -3075,6 +3092,25 @@ impl HeadlessServer {
                     status: report.status,
                     diagnostics: report.diagnostics,
                 },
+            })
+            .unwrap_or_else(|err| {
+                serde_json::to_string(&api::schema::ErrorResponse {
+                    id: String::new(),
+                    error: api::schema::ErrorBody {
+                        code: "serialization_error".into(),
+                        message: err.to_string(),
+                    },
+                })
+                .unwrap_or_else(|_| "{}".to_string())
+            })
+        } else if matches!(
+            &msg.request.method,
+            api::schema::Method::ServerDetachOtherClients(_)
+        ) {
+            let detached_count = self.detach_other_shell_clients(None);
+            serde_json::to_string(&api::schema::SuccessResponse {
+                id: msg.request.id.clone(),
+                result: api::schema::ResponseResult::ClientsDetached { detached_count },
             })
             .unwrap_or_else(|err| {
                 serde_json::to_string(&api::schema::ErrorResponse {

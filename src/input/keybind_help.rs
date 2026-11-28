@@ -84,6 +84,10 @@ pub(crate) fn keybind_help_groups(
                 entry(binding_label(&keybinds.help), "keybinds"),
                 entry(binding_label(&keybinds.settings), "settings"),
                 entry(binding_label(&keybinds.detach), "detach"),
+                entry(
+                    binding_label(&keybinds.detach_others),
+                    "detach other clients",
+                ),
                 entry(binding_label(&keybinds.reload_config), "reload config"),
                 entry(
                     binding_label(&keybinds.open_notification_target),

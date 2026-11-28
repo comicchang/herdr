@@ -351,7 +351,7 @@ pub struct KeysConfig {
     pub remove_worktree: BindingConfig,
     /// Rename the selected workspace. Default: "prefix+shift+w"
     pub rename_workspace: BindingConfig,
-    /// Close the selected workspace. Default: "prefix+shift+d"
+    /// Close the selected workspace. Unset by default (configure e.g. "prefix+ctrl+d").
     pub close_workspace: BindingConfig,
     /// Open the workspace navigation surface. Default: "prefix+w"
     pub workspace_picker: BindingConfig,
@@ -371,6 +371,8 @@ pub struct KeysConfig {
     pub navigate_pane_right: BindingConfig,
     /// Detach the current client from its Herdr server. Default: "prefix+q".
     pub detach: BindingConfig,
+    /// Detach all other attached shell clients from the Herdr server, keeping this client. Default: "prefix+shift+d".
+    pub detach_others: BindingConfig,
     /// Reload config.toml in the running app/server. Default: "prefix+shift+r".
     pub reload_config: BindingConfig,
     /// Focus the currently visible notification target. Default: "prefix+o".
@@ -508,6 +510,8 @@ pub(crate) struct KeysConfigOverlay {
     navigate_pane_right: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detach: Option<BindingConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detach_others: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reload_config: Option<BindingConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -661,6 +665,7 @@ impl<'de> Deserialize<'de> for KeysConfig {
         apply_field!(navigate_pane_up);
         apply_field!(navigate_pane_right);
         apply_field!(detach);
+        apply_field!(detach_others);
         apply_field!(reload_config);
         apply_field!(open_notification_target);
         apply_field!(previous_workspace);
@@ -766,6 +771,7 @@ impl KeysConfig {
         copy_effective_action_field!(navigate_pane_up, keybinds.navigate.pane_up);
         copy_effective_action_field!(navigate_pane_right, keybinds.navigate.pane_right);
         copy_effective_action_field!(detach, keybinds.detach);
+        copy_effective_action_field!(detach_others, keybinds.detach_others);
         copy_effective_action_field!(reload_config, keybinds.reload_config);
         copy_effective_action_field!(open_notification_target, keybinds.open_notification_target);
         copy_effective_action_field!(previous_workspace, keybinds.previous_workspace);
@@ -1046,6 +1052,12 @@ pub struct ServerConfig {
     pub headless_cols: u16,
     /// Virtual terminal height used when no client is attached. Default: 40.
     pub headless_rows: u16,
+    /// Enforce single-client PTY geometry ownership: when a shell client
+    /// attaches, activates, focuses, or interacts, clear stale outer focus and
+    /// geometry ownership from other shell clients without disconnecting them
+    /// (preventing remote bridge supervisor reconnect loops) and ignore resize
+    /// events from non-foreground clients. Default: false.
+    pub exclusive_client_geometry: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1128,7 +1140,7 @@ impl Default for KeysConfig {
             open_worktree: BindingConfig::empty(),
             remove_worktree: BindingConfig::empty(),
             rename_workspace: BindingConfig::one("prefix+shift+w"),
-            close_workspace: BindingConfig::one("prefix+shift+d"),
+            close_workspace: BindingConfig::empty(),
             workspace_picker: BindingConfig::one("prefix+w"),
             goto: BindingConfig::one("prefix+g"),
             navigate_workspace_up: BindingConfig::one("up"),
@@ -1138,6 +1150,7 @@ impl Default for KeysConfig {
             navigate_pane_up: BindingConfig::one("k"),
             navigate_pane_right: BindingConfig::one("l"),
             detach: BindingConfig::one("prefix+q"),
+            detach_others: BindingConfig::one("prefix+shift+d"),
             reload_config: BindingConfig::one("prefix+shift+r"),
             open_notification_target: BindingConfig::one("prefix+o"),
             previous_workspace: BindingConfig::empty(),
@@ -1318,6 +1331,7 @@ impl Default for ServerConfig {
             allow_unelevated_clients: false,
             headless_cols: crate::config::DEFAULT_HEADLESS_COLS,
             headless_rows: crate::config::DEFAULT_HEADLESS_ROWS,
+            exclusive_client_geometry: false,
         }
     }
 }

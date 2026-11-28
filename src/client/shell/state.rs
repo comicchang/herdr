@@ -627,6 +627,7 @@ pub(super) enum PendingEndpointKind {
     ReleaseNotesDismiss,
     PopupCommand,
     ReloadConfig,
+    DetachOthers,
     IntegrationList,
     IntegrationInstall,
     PrepareWorktreeCreate {

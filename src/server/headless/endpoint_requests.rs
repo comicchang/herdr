@@ -75,6 +75,21 @@ impl HeadlessServer {
             self.send_to_client(client_id, message);
             return false;
         }
+        if matches!(
+            request.method,
+            api::schema::Method::ServerDetachOtherClients(_)
+        ) {
+            let detached_count = self.detach_other_shell_clients(Some(client_id));
+            self.send_to_client(
+                client_id,
+                crate::server::client_commands::success_message_with_result(
+                    boot_id,
+                    request_id,
+                    api::schema::ResponseResult::ClientsDetached { detached_count },
+                ),
+            );
+            return detached_count > 0;
+        }
 
         let api_request_id = format!(
             "endpoint:{}:{client_id}:{request_id}",

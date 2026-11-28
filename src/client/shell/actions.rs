@@ -80,6 +80,17 @@ impl ClientShellState {
                     outcome.resize = true;
                     return;
                 }
+                if action == crate::input::KeybindAction::DetachOthers {
+                    self.push_endpoint_method_with_kind(
+                        crate::api::schema::Method::ServerDetachOtherClients(
+                            crate::api::schema::EmptyParams::default(),
+                        ),
+                        PendingEndpointKind::DetachOthers,
+                        outcome,
+                    );
+                    outcome.repaint = true;
+                    return;
+                }
                 if action == crate::input::KeybindAction::NewWorkspace {
                     if self.config.prompt_new_workspace_name {
                         self.open_new_workspace_overlay();
@@ -823,6 +834,19 @@ impl ClientShellState {
                     Ok(_) => {
                         self.set_endpoint_error(
                             "endpoint returned an unexpected config reload result",
+                        );
+                        true
+                    }
+                    Err(_) => true,
+                };
+                return (repaint, Vec::new());
+            }
+            PendingEndpointKind::DetachOthers => {
+                let repaint = match result {
+                    Ok(crate::api::schema::ResponseResult::ClientsDetached { .. }) => false,
+                    Ok(_) => {
+                        self.set_endpoint_error(
+                            "endpoint returned an unexpected detach-others result",
                         );
                         true
                     }

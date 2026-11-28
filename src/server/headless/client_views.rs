@@ -644,16 +644,22 @@ impl HeadlessServer {
             };
             viewed_tabs.entry(tab_id).or_default().push(client_id);
         }
-        for viewers in viewed_tabs.values_mut() {
-            viewers.sort_unstable();
-        }
         for (tab_id, viewers) in viewed_tabs {
             let controller_is_viewing = self
                 .tab_geometry_controllers
                 .get(&tab_id)
                 .is_some_and(|controller| viewers.contains(controller));
             if !controller_is_viewing {
-                self.tab_geometry_controllers.insert(tab_id, viewers[0]);
+                if let Some(&winner) = viewers.iter().max_by_key(|&&cid| {
+                    let client = self.clients.get(&cid);
+                    (
+                        client.is_some_and(|c| c.outer_terminal_focus == Some(true)),
+                        client.map_or(0, |c| c.last_activity),
+                        cid,
+                    )
+                }) {
+                    self.tab_geometry_controllers.insert(tab_id, winner);
+                }
             }
         }
 
@@ -688,6 +694,92 @@ impl HeadlessServer {
             self.finish_shell_tab_geometry_change(start_pending_agent_resumes);
         }
         reapplied
+    }
+
+    pub(super) fn exclusive_client_geometry_enabled(&self) -> bool {
+        self.app.state.exclusive_client_geometry
+    }
+
+    /// Force-detaches every attached `ClientShell` except `keep_client_id`
+    /// (defaulting to the current foreground or most recently active shell
+    /// client). Sends `"detached"` so ordinary TUI clients exit cleanly with
+    /// status 0 instead of hanging or reconnecting.
+    pub(super) fn detach_other_shell_clients(&mut self, keep_client_id: Option<u64>) -> usize {
+        let keep_id = keep_client_id
+            .filter(|id| {
+                self.clients
+                    .get(id)
+                    .is_some_and(ClientConnection::is_shell_client)
+            })
+            .or_else(|| {
+                self.foreground_client_id.filter(|id| {
+                    self.clients
+                        .get(id)
+                        .is_some_and(ClientConnection::is_shell_client)
+                })
+            })
+            .or_else(|| {
+                self.clients
+                    .iter()
+                    .filter(|(_, client)| client.is_shell_client())
+                    .max_by_key(|(&cid, client)| {
+                        (
+                            client.outer_terminal_focus == Some(true),
+                            client.last_activity,
+                            cid,
+                        )
+                    })
+                    .map(|(&cid, _)| cid)
+            });
+        let Some(keep_id) = keep_id else {
+            return 0;
+        };
+        let victim_ids = self
+            .clients
+            .iter()
+            .filter(|(&cid, client)| cid != keep_id && client.is_shell_client())
+            .map(|(&cid, _)| cid)
+            .collect::<Vec<_>>();
+        if victim_ids.is_empty() {
+            return 0;
+        }
+        let detached_count = victim_ids.len();
+        for victim_id in victim_ids {
+            info!(victim_id, keep_id, "force-detaching other shell client");
+            self.send_to_client(
+                victim_id,
+                ServerMessage::ServerShutdown {
+                    reason: Some("detached".to_owned()),
+                },
+            );
+            if let Some(client) = self.clients.get_mut(&victim_id) {
+                client.writer = None;
+            }
+            let _ = self.remove_client(victim_id);
+        }
+        self.promote_client_to_foreground(keep_id);
+        self.claim_shell_tab_geometry(keep_id, true);
+        self.resize_tabs_for_only_shell_client(true);
+        detached_count
+    }
+
+    /// Yields stale outer focus and tab-geometry ownership from all other shell
+    /// clients without disconnecting their sockets (so `remote-client-bridge`
+    /// supervisors do not spin in reconnect loops).
+    pub(super) fn yield_other_shell_clients_geometry(&mut self, winner_client_id: u64) {
+        if !self.exclusive_client_geometry_enabled() {
+            return;
+        }
+        for (&other_id, client) in &mut self.clients {
+            if other_id != winner_client_id
+                && client.is_shell_client()
+                && client.outer_terminal_focus == Some(true)
+            {
+                client.outer_terminal_focus = Some(false);
+            }
+        }
+        self.tab_geometry_controllers
+            .retain(|_, controller_id| *controller_id == winner_client_id);
     }
 
     pub(super) fn claim_shell_tab_geometry(
@@ -951,8 +1043,10 @@ impl HeadlessServer {
         }
         let geometry_changed = method_claims_geometry
             && if reconcile {
+                self.yield_other_shell_clients_geometry(client_id);
                 self.reapply_controlled_shell_tab_geometry(false)
             } else {
+                self.yield_other_shell_clients_geometry(client_id);
                 self.claim_shell_tab_geometry(client_id, false)
                     || self.resize_shell_tab_if_controller(client_id, false)
             };

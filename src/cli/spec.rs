@@ -163,6 +163,10 @@ fn server_command() -> Command {
         .subcommand(Command::new("stop").about("Stop the running server"))
         .subcommand(Command::new("reload-config").about("Reload config in the running server"))
         .subcommand(
+            Command::new("detach-others")
+                .about("Detach all other attached shell clients except the active one"),
+        )
+        .subcommand(
             Command::new("agent-manifests")
                 .about("Show active agent detection manifests")
                 .arg(json_flag()),

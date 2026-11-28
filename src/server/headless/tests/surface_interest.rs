@@ -866,3 +866,234 @@ async fn two_headless_servers_drive_atomic_endpoint_handoff() {
     shutdown_test_runtimes(&mut source_server);
     shutdown_test_runtimes(&mut target_server);
 }
+
+#[tokio::test]
+async fn exclusive_client_geometry_takes_over_stale_focused_client_without_disconnecting() {
+    let mut server = test_headless_server();
+    server.app.state.exclusive_client_geometry = true;
+    let pane_id = install_shared_view_test_runtime(&mut server);
+
+    let (old_control, _) = connect_test_shell(&mut server, 7, 120, 40);
+    let _ = old_control.recv().expect("old client snapshot");
+    assert!(server.handle_server_event(ServerEvent::ClientShellFocus {
+        client_id: 7,
+        focused: true,
+    }));
+    let shared_tab_id = server.shell_tab_id_for_client(7).expect("shared tab");
+    assert_eq!(server.clients[&7].outer_terminal_focus, Some(true));
+    assert_eq!(
+        server.tab_geometry_controllers.get(&shared_tab_id),
+        Some(&7)
+    );
+
+    // New SSH client attaches while the old client was left focused in the foreground.
+    let (new_control, _) = connect_test_shell(&mut server, 8, 80, 24);
+    let _ = new_control.recv().expect("new client snapshot");
+
+    // New client takes geometry ownership; old client stays connected (no reconnect storm)
+    // but loses stale outer focus and geometry control.
+    assert!(server.clients.contains_key(&7));
+    assert_eq!(server.clients[&7].outer_terminal_focus, Some(false));
+    assert_eq!(server.foreground_client_id, Some(8));
+    assert_eq!(
+        server.tab_geometry_controllers.get(&shared_tab_id),
+        Some(&8)
+    );
+    let new_size = server.app.state.workspaces[0].test_runtimes[&pane_id].current_size();
+    assert_eq!(new_size, (24, 79));
+
+    // Spurious resize events from the forgotten client must not steal foreground or resize PTYs.
+    assert!(server.handle_server_event(ServerEvent::ClientShellResize {
+        client_id: 7,
+        surface_cols: 140,
+        surface_rows: 45,
+        cell_width_px: 0,
+        cell_height_px: 0,
+        pixel_mouse: false,
+    }));
+    assert_eq!(server.foreground_client_id, Some(8));
+    assert_eq!(
+        server.tab_geometry_controllers.get(&shared_tab_id),
+        Some(&8)
+    );
+    assert_eq!(
+        server.app.state.workspaces[0].test_runtimes[&pane_id].current_size(),
+        new_size
+    );
+
+    // Returning to the old machine and focusing it cleanly reclaims geometry.
+    assert!(server.handle_server_event(ServerEvent::ClientShellFocus {
+        client_id: 7,
+        focused: true,
+    }));
+    assert_eq!(server.foreground_client_id, Some(7));
+    assert_eq!(
+        server.tab_geometry_controllers.get(&shared_tab_id),
+        Some(&7)
+    );
+    assert_eq!(
+        server.app.state.workspaces[0].test_runtimes[&pane_id].current_size(),
+        (45, 139)
+    );
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn reapply_controlled_shell_tab_geometry_prefers_most_recently_active_viewer() {
+    let mut server = test_headless_server();
+    let _pane_id = install_shared_view_test_runtime(&mut server);
+
+    let (old_control, _) = connect_test_shell(&mut server, 7, 120, 40);
+    let _ = old_control.recv().expect("old client snapshot");
+    let (new_control, _) = connect_test_shell(&mut server, 8, 80, 24);
+    let _ = new_control.recv().expect("new client snapshot");
+
+    let shared_tab_id = server.shell_tab_id_for_client(8).expect("shared tab");
+    server.tab_geometry_controllers.remove(&shared_tab_id);
+    assert!(server.promote_client_to_foreground(7));
+    assert!(server.promote_client_to_foreground(8));
+
+    assert!(server.reapply_controlled_shell_tab_geometry(false));
+    assert_eq!(
+        server.tab_geometry_controllers.get(&shared_tab_id),
+        Some(&8),
+        "most recently active client should win over lowest client_id"
+    );
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn client_shell_detach_other_clients_keeps_requesting_client_and_detaches_others() {
+    let mut server = test_headless_server();
+    let pane_id = install_shared_view_test_runtime(&mut server);
+
+    let (caller_control, _) = connect_test_shell(&mut server, 7, 80, 24);
+    let _ = caller_control.recv().expect("caller client snapshot");
+    let (other_control, _) = connect_test_shell(&mut server, 8, 120, 40);
+    let _ = other_control.recv().expect("other client snapshot");
+    assert!(server.handle_server_event(ServerEvent::ClientShellFocus {
+        client_id: 8,
+        focused: true,
+    }));
+    // Client 8 is currently foreground and owns geometry at (40, 119).
+    assert_eq!(server.foreground_client_id, Some(8));
+    assert_eq!(
+        server.app.state.workspaces[0].test_runtimes[&pane_id].current_size(),
+        (40, 119)
+    );
+
+    // Client 7 presses prefix+D -> sends ServerDetachOtherClients over client-shell lane.
+    let boot_id = server.client_shell_boot_id.clone();
+    assert!(
+        server.handle_server_event(ServerEvent::ClientShellEndpointRequest {
+            client_id: 7,
+            boot_id,
+            request: Box::new(api::schema::Request {
+                id: "prefix-d-detach-others".into(),
+                method: api::schema::Method::ServerDetachOtherClients(
+                    api::schema::EmptyParams::default(),
+                ),
+            }),
+        })
+    );
+
+    assert!(
+        server.clients.contains_key(&7),
+        "requesting client 7 must stay connected"
+    );
+    assert!(
+        !server.clients.contains_key(&8),
+        "other client 8 must be detached"
+    );
+    assert_eq!(server.foreground_client_id, Some(7));
+    assert_eq!(
+        server.app.state.workspaces[0].test_runtimes[&pane_id].current_size(),
+        (24, 79),
+        "PTY geometry must immediately switch to the surviving requesting client"
+    );
+
+    let mut saw_detached = false;
+    while let Ok(bytes) = other_control.try_recv() {
+        if matches!(
+            read_server_message(bytes),
+            ServerMessage::ServerShutdown {
+                reason: Some(reason)
+            } if reason == "detached"
+        ) {
+            saw_detached = true;
+            break;
+        }
+    }
+    assert!(
+        saw_detached,
+        "detached client should receive clean detached shutdown"
+    );
+
+    let mut saw_response = false;
+    while let Ok(bytes) = caller_control.try_recv() {
+        if let ServerMessage::ClientShellEndpointResponseChunk {
+            request_id,
+            final_chunk: true,
+            data,
+            ..
+        } = read_server_message(bytes)
+        {
+            if request_id == "prefix-d-detach-others" {
+                let resp: api::schema::SuccessResponse =
+                    serde_json::from_slice(&data).expect("valid endpoint response json");
+                assert_eq!(
+                    resp.result,
+                    api::schema::ResponseResult::ClientsDetached { detached_count: 1 }
+                );
+                saw_response = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_response,
+        "calling client should receive ClientsDetached response"
+    );
+    shutdown_test_runtimes(&mut server);
+}
+
+#[tokio::test]
+async fn server_detach_other_clients_api_detaches_all_except_foreground() {
+    let mut server = test_headless_server();
+    let pane_id = install_shared_view_test_runtime(&mut server);
+
+    let (c7_control, _) = connect_test_shell(&mut server, 7, 120, 40);
+    let _ = c7_control.recv().expect("c7 snapshot");
+    let (c8_control, _) = connect_test_shell(&mut server, 8, 90, 30);
+    let _ = c8_control.recv().expect("c8 snapshot");
+    let (c9_control, _) = connect_test_shell(&mut server, 9, 80, 24);
+    let _ = c9_control.recv().expect("c9 snapshot");
+
+    assert_eq!(server.foreground_client_id, Some(9));
+    let (resp_tx, resp_rx) = std::sync::mpsc::channel();
+    server.handle_api_request_with_shutdown_check(crate::api::ApiRequestMessage {
+        request: crate::api::schema::Request {
+            id: "test-detach-others".into(),
+            method: crate::api::schema::Method::ServerDetachOtherClients(
+                crate::api::schema::EmptyParams::default(),
+            ),
+        },
+        respond_to: resp_tx,
+        response_write_complete: None,
+    });
+    let raw = resp_rx.recv().expect("detach response");
+    let resp: crate::api::schema::SuccessResponse =
+        serde_json::from_str(&raw).expect("valid success response");
+    assert_eq!(
+        resp.result,
+        crate::api::schema::ResponseResult::ClientsDetached { detached_count: 2 }
+    );
+    assert!(!server.clients.contains_key(&7));
+    assert!(!server.clients.contains_key(&8));
+    assert!(server.clients.contains_key(&9));
+    assert_eq!(
+        server.app.state.workspaces[0].test_runtimes[&pane_id].current_size(),
+        (24, 79)
+    );
+    shutdown_test_runtimes(&mut server);
+}
