@@ -1,0 +1,226 @@
+name: Upstream Sync & Patch
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: Optional upstream release tag override (default latest stable release)
+        required: false
+        type: string
+      dry_run:
+        description: Test rebase + targeted unit tests without pushing or releasing
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  RUST_TOOLCHAIN_VERSION: 1.96.1
+
+jobs:
+  sync:
+    if: github.repository == 'comicchang/herdr'
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.sync.outputs.should_release }}
+      release_tag: ${{ steps.sync.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.FORK_AUTOMATION_TOKEN || github.token }}
+
+      - name: Check latest upstream release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OVERRIDE_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$OVERRIDE_TAG" ]]; then
+            UPSTREAM_TAG="$OVERRIDE_TAG"
+          else
+            UPSTREAM_TAG="$(gh api repos/herdrdev/herdr/releases/latest --jq '.tag_name')"
+          fi
+          if [[ -z "$UPSTREAM_TAG" || "$UPSTREAM_TAG" != v* ]]; then
+            echo "error: invalid upstream tag '$UPSTREAM_TAG'" >&2
+            exit 1
+          fi
+          FORK_TAG="${UPSTREAM_TAG}.1"
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "fork_tag=${FORK_TAG}" >> "$GITHUB_OUTPUT"
+
+          if git rev-parse -q --verify "refs/tags/${FORK_TAG}" >/dev/null; then
+            echo "Already synced and tagged ${FORK_TAG}; nothing to do."
+            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New upstream release ${UPSTREAM_TAG} detected (target fork tag: ${FORK_TAG})."
+            echo "needs_sync=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Rust
+        if: steps.check.outputs.needs_sync == 'true'
+        uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+
+      - name: Install Zig
+        if: steps.check.outputs.needs_sync == 'true'
+        uses: vercel-labs/setup-zig@83c1594f26b86da8a9a8ddd9b5ee5f3af0f96943 # v1.0.2
+        with:
+          version: 0.16.0
+
+      - name: Install Linux build tools
+        if: steps.check.outputs.needs_sync == 'true'
+        run: |
+          sudo find /etc/apt/sources.list.d -type f \( -iname '*microsoft*' -o -iname '*azure-cli*' \) -print -delete
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build
+
+      - name: Replay fork patches onto upstream tag and verify
+        id: sync
+        if: steps.check.outputs.needs_sync == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.check.outputs.upstream_tag }}
+          FORK_TAG: ${{ steps.check.outputs.fork_tag }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          echo "should_release=false" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${FORK_TAG}" >> "$GITHUB_OUTPUT"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          PREV_BASE="$(tr -d '[:space:]' < .github/upstream-base.txt)"
+          PATCH_COMMITS="$(git rev-list --reverse "${PREV_BASE}..HEAD")"
+          if [[ -z "$PATCH_COMMITS" ]]; then
+            echo "error: no fork commits found after ${PREV_BASE}" >&2
+            exit 1
+          fi
+
+          git remote add upstream https://github.com/herdrdev/herdr.git || git remote set-url upstream https://github.com/herdrdev/herdr.git
+          git fetch upstream "refs/tags/${UPSTREAM_TAG}:refs/tags/${UPSTREAM_TAG}"
+          UPSTREAM_SHA="$(git rev-parse "${UPSTREAM_TAG}^{commit}")"
+
+          git checkout -B "sync/${UPSTREAM_TAG}" "${UPSTREAM_TAG}"
+
+          CONFLICT_LOG="$(mktemp)"
+          report_failure() {
+            local stage="$1"
+            local detail="$2"
+            local title="[upstream-sync] Failed to replay patches onto ${UPSTREAM_TAG}"
+            local body
+            body=$(
+              printf '%s\n' \
+                "Automated upstream sync onto **\`herdrdev/herdr\` \`${UPSTREAM_TAG}\`** (\`${UPSTREAM_SHA}\`) failed during **${stage}**." \
+                "" \
+                "Branch \`master\` was **not** modified." \
+                "" \
+                "### Details" \
+                '```' \
+                "${detail}" \
+                '```' \
+                "" \
+                "### Local recovery steps" \
+                '```bash' \
+                "git fetch upstream tag ${UPSTREAM_TAG}" \
+                "git checkout -b sync/${UPSTREAM_TAG} ${UPSTREAM_TAG}" \
+                "git cherry-pick ${PREV_BASE}..master" \
+                "HERDR_UPDATE_API_SCHEMA=1 cargo test --bin herdr generated_protocol_schema_artifact_is_current" \
+                "git checkout master && git reset --hard sync/${UPSTREAM_TAG}" \
+                "git tag -a ${FORK_TAG} -m \"herdr ${FORK_TAG}\"" \
+                "git push --force-with-lease fork master && git push fork ${FORK_TAG}" \
+                '```'
+            )
+            if [[ "$DRY_RUN" != "true" ]]; then
+              EXISTING="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"${UPSTREAM_TAG}\"" --json number --jq '.[0].number // empty')"
+              if [[ -n "$EXISTING" ]]; then
+                gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$body"
+              else
+                gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+              fi
+            fi
+            echo "$detail" >&2
+            exit 1
+          }
+
+          for sha in $PATCH_COMMITS; do
+            if ! git cherry-pick "$sha" >"$CONFLICT_LOG" 2>&1; then
+              # Auto-resolve generated schema and base marker conflicts; abort on real code conflicts.
+              UNMERGED="$(git diff --name-only --diff-filter=U)"
+              REAL_CONFLICTS=""
+              for f in $UNMERGED; do
+                if [[ "$f" == "docs/next/api/herdr-api.schema.json" || "$f" == ".github/upstream-base.txt" ]]; then
+                  git checkout --theirs "$f" 2>/dev/null || git checkout --ours "$f"
+                  git add "$f"
+                else
+                  REAL_CONFLICTS+="${f}"$'\n'
+                fi
+              done
+              if [[ -n "$REAL_CONFLICTS" ]]; then
+                STATUS_OUT="$(cat "$CONFLICT_LOG"; echo "--- Unmerged ---"; echo "$REAL_CONFLICTS")"
+                git cherry-pick --abort || true
+                report_failure "cherry-pick of ${sha}" "$STATUS_OUT"
+              fi
+              GIT_EDITOR=true git cherry-pick --continue
+            fi
+          done
+
+          # Record new upstream base SHA for future sync runs.
+          printf '%s\n' "$UPSTREAM_SHA" > .github/upstream-base.txt
+          git add .github/upstream-base.txt
+
+          # Regenerate protocol API schema in case upstream added/changed methods.
+          if ! HERDR_UPDATE_API_SCHEMA=1 cargo test --bin herdr generated_protocol_schema_artifact_is_current -- --test-threads=1 >"$CONFLICT_LOG" 2>&1; then
+            report_failure "schema regeneration" "$(tail -n 80 "$CONFLICT_LOG")"
+          fi
+          git add docs/next/api/herdr-api.schema.json
+
+          if ! git diff --cached --quiet; then
+            git commit --amend --no-edit
+          fi
+
+          # Run targeted fork regression tests before pushing or tagging.
+          for filter in \
+            client_commands \
+            surface_interest \
+            api::schema::tests \
+            cli::server \
+            config::keybinds \
+            config::model::tests \
+            prefix_shift_d_emits_server_detach_other_clients \
+            input::keybind; do
+            if ! cargo test --bin herdr "$filter" -- --test-threads=1 >"$CONFLICT_LOG" 2>&1; then
+              report_failure "cargo test (${filter})" "$(tail -n 80 "$CONFLICT_LOG")"
+            fi
+          done
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "Dry-run succeeded cleanly for ${UPSTREAM_TAG} -> ${FORK_TAG}."
+            exit 0
+          fi
+
+          git branch -f master HEAD
+          git tag -a "$FORK_TAG" -m "herdr ${FORK_TAG} (synced from upstream ${UPSTREAM_TAG})"
+          git push --force-with-lease origin master
+          git push origin "$FORK_TAG"
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "Successfully synced master and tagged ${FORK_TAG}."
+
+  release:
+    if: needs.sync.outputs.should_release == 'true'
+    needs: [sync]
+    uses: ./.github/workflows/fork-release.yml
+    with:
+      tag: ${{ needs.sync.outputs.release_tag }}
+    secrets:
+      FORK_AUTOMATION_TOKEN: ${{ secrets.FORK_AUTOMATION_TOKEN }}

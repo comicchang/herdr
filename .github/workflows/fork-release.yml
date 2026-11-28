@@ -10,6 +10,15 @@ on:
         description: Release tag to publish (e.g. v0.9.5.1)
         required: true
         type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to publish (e.g. v0.9.6.1)
+        required: true
+        type: string
+    secrets:
+      FORK_AUTOMATION_TOKEN:
+        required: false
 
 permissions:
   contents: write
@@ -35,6 +44,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
+          ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
 
       - name: Install Rust
@@ -88,6 +98,7 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
+          ref: ${{ inputs.tag || github.ref_name }}
           persist-credentials: false
 
       - name: Install Rust
@@ -155,3 +166,32 @@ jobs:
               --title "herdr $TAG (custom fork)" \
               --notes "Custom fork build with native \`prefix+D\` (\`detach_others\`), \`herdr server detach-others\`, and optional \`[server] exclusive_client_geometry\`."
           fi
+
+  bump-homebrew-tap:
+    if: github.repository == 'comicchang/herdr'
+    needs: [publish]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update comicchang/homebrew-tap Formula/herdr.rb
+        env:
+          TAP_TOKEN: ${{ secrets.FORK_AUTOMATION_TOKEN }}
+          GH_TOKEN: ${{ secrets.FORK_AUTOMATION_TOKEN || github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$TAP_TOKEN" ]]; then
+            echo "::notice::Secret FORK_AUTOMATION_TOKEN is not set; skipping automatic bump of comicchang/homebrew-tap. Run ./scripts/bump-herdr.sh $TAG in homebrew-tap manually or add FORK_AUTOMATION_TOKEN."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/comicchang/homebrew-tap.git" tap
+          cd tap
+          ./scripts/bump-herdr.sh "$TAG"
+          if git diff --quiet Formula/herdr.rb; then
+            echo "Formula/herdr.rb is already up to date for $TAG"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/herdr.rb
+          git commit -m "chore(herdr): bump to ${TAG}"
+          git push origin main
