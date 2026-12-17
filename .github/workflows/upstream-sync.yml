@@ -204,6 +204,10 @@ jobs:
             fi
           done
 
+          if ! python3 -m unittest scripts.test_config_reference_check >"$CONFLICT_LOG" 2>&1; then
+            report_failure "scripts.test_config_reference_check" "$(tail -n 80 "$CONFLICT_LOG")"
+          fi
+
           if [[ "$DRY_RUN" == "true" ]]; then
             echo "Dry-run succeeded cleanly for ${UPSTREAM_TAG} -> ${FORK_TAG}."
             exit 0
