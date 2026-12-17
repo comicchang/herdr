@@ -33,6 +33,12 @@
           "type": "integer",
           "default": "40",
           "description": "Virtual terminal height used for layout and newly created panes when no client is attached. Must be greater than zero."
+        },
+        {
+          "key": "server.exclusive_client_geometry",
+          "type": "boolean",
+          "default": "false",
+          "description": "Enforce single-client PTY geometry ownership by clearing stale outer focus and geometry ownership from other shell clients when a client attaches or interacts, and ignoring resize events from non-foreground clients."
         }
       ]
     },
@@ -588,6 +594,12 @@
           "type": "keybinding",
           "default": "\"prefix+q\"",
           "description": "Detach the current client from its Herdr server."
+        },
+        {
+          "key": "keys.detach_others",
+          "type": "keybinding",
+          "default": "\"prefix+shift+d\"",
+          "description": "Detach all other attached shell clients from the Herdr server, keeping this client."
         },
         {
           "key": "keys.reload_config",
