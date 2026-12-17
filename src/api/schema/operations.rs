@@ -152,6 +152,7 @@ mod tests {
         let expected = [
             "server.reload_config",
             "server.reload_agent_manifests",
+            "server.detach_other_clients",
             "notification.show",
             "product_announcement.dismiss",
             "release_notes.dismiss",

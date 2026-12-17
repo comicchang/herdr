@@ -193,6 +193,7 @@ jobs:
             client_commands \
             surface_interest \
             api::schema::tests \
+            api::schema::operations::tests \
             cli::server \
             config::keybinds \
             config::model::tests \
