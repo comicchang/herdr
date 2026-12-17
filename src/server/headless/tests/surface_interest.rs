@@ -1013,7 +1013,7 @@ async fn client_shell_detach_other_clients_keeps_requesting_client_and_detaches_
     );
 
     let mut saw_detached = false;
-    while let Ok(bytes) = other_control.try_recv() {
+    while let Ok(bytes) = other_control.recv_timeout(std::time::Duration::from_secs(2)) {
         if matches!(
             read_server_message(bytes),
             ServerMessage::ServerShutdown {
@@ -1030,7 +1030,7 @@ async fn client_shell_detach_other_clients_keeps_requesting_client_and_detaches_
     );
 
     let mut saw_response = false;
-    while let Ok(bytes) = caller_control.try_recv() {
+    while let Ok(bytes) = caller_control.recv_timeout(std::time::Duration::from_secs(2)) {
         if let ServerMessage::ClientShellEndpointResponseChunk {
             request_id,
             final_chunk: true,
